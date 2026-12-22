@@ -154,7 +154,13 @@ setup_sshd() {
   fi
 }
 
-# --- 3. tunnel awam (bore.pub) ------------------------------------------------
+# --- 3. tunnel awam (bore utama, pinggy sandaran) ------------------------------
+# bore.pub tiada had masa tetapi DNS/portnya boleh mati; pinggy (SSH, tanpa akaun)
+# tiada masalah DNS tetapi tamat 60 minit pada tier percuma. Jadi: cuba bore,
+# jatuh ke pinggy, dan pinggy diperbaharui sendiri oleh tunnel-loop.sh.
+TUNNEL="${TUNNEL:-auto}"   # auto|bore|pinggy
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
 bore_target() {
   case "$(uname -m)" in
     x86_64|amd64)  echo "x86_64-unknown-linux-musl" ;;
@@ -185,8 +191,61 @@ bore_pid() {
   [ -n "$p" ] && kill -0 "$p" 2>/dev/null && echo "$p"
 }
 
+pinggy_start() {
+  # TCP reverse tunnel melalui SSH ke pinggy. Tiada akaun, tiada token.
+  local log="$STATE_DIR/pinggy.log" p host port addr
+  : > "$log"
+  nohup ssh -p 443 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 -o ServerAliveCountMax=3 \
+        -R0:localhost:"$SSH_PORT_TARGET" tcp@a.pinggy.io >> "$log" 2>&1 &
+  p=$!
+  echo "$p" > "$STATE_DIR/pinggy.pid"
+  date +%s > "$STATE_DIR/started"
+  local i
+  for i in $(seq 1 15); do
+    sleep 2
+    addr="$(grep -oE 'tcp://[^ ]+' "$log" | tail -1)"
+    [ -n "$addr" ] && break
+    kill -0 "$p" 2>/dev/null || break
+  done
+  if [ -z "$addr" ]; then
+    kill "$p" 2>/dev/null || true
+    rm -f "$STATE_DIR/pinggy.pid"
+    return 1
+  fi
+  host="${addr#tcp://}"; host="${host%:*}"; port="${addr##*:}"
+  printf 'ssh -p %s %s@%s\n' "$port" "$(real_user)" "$host" > "$STATE_DIR/url.txt"
+  echo "pinggy" > "$STATE_DIR/tunnel-kind"
+  ok "tunnel awam (pinggy): $(cat "$STATE_DIR/url.txt")"
+}
+
+# bore.pub boleh mati dari sisi DNS (getaddrinfo gagal) tanpa binari bore tahu.
+# Semak 3 saat sahaja, jangan buang 2 minit pada cubaan port yang pasti gagal.
+bore_dns_ok() {
+  getent hosts "$PUBLIC_HOST" >/dev/null 2>&1 && return 0
+  timeout 3 bash -c "exec 3<>/dev/tcp/$PUBLIC_HOST/7835" 2>/dev/null
+}
+
 start_tunnel() {
-  local b; b="$(bore_bin)"
+  stop_tunnel quiet
+  if [ "$TUNNEL" = "pinggy" ]; then
+    pinggy_start || die "pinggy gagal: $(tail -n 2 "$STATE_DIR/pinggy.log" 2>/dev/null | tr '\n' ' ')"
+    return 0
+  fi
+  if [ "$TUNNEL" = "auto" ] && ! bore_dns_ok; then
+    warn "$PUBLIC_HOST tidak menjawab (DNS/port mati) — terus ke pinggy"
+  else
+    _start_bore && return 0
+    if [ "$TUNNEL" = "bore" ]; then
+      die "bore gagal (TUNNEL=bore, tiada sandaran)"
+    fi
+    warn "bore gagal — beralih ke pinggy"
+  fi
+  pinggy_start || die "bore dan pinggy kedua-duanya gagal"
+}
+
+_start_bore() {
+  local b; b="$(bore_bin)" || return 1
   stop_tunnel quiet
   # Port tetap diutamakan supaya alamat kekal. Tetapi klien bore zombie (dari
   # run yang di-cancel) boleh memegang port itu berjam-jam di pelayan, dan ia
@@ -215,7 +274,7 @@ start_tunnel() {
         say "port $want masih dipegang nod lain — beralih ke port rawak" >&2
         want=0; attempt=0; max=2; continue
       fi
-      die "bore gagal: $(tail -n 2 "$STATE_DIR/bore.log" | tr '\n' ' ')"
+      return 1
     fi
     say "port $want belum bebas (cubaan $attempt/$max) — tunggu 20s" >&2
     sleep 20
@@ -223,17 +282,28 @@ start_tunnel() {
 
   local addr
   addr="$(grep -oE 'listening at [^ ]+' "$STATE_DIR/bore.log" | tail -1 | awk '{print $3}')"
-  [ -n "$addr" ] || die "bore tidak memberi alamat: $(tr '\n' ' ' < "$STATE_DIR/bore.log")"
+  [ -n "$addr" ] || { say "bore tidak memberi alamat" >&2; return 1; }
   local host="${addr%:*}" port="${addr##*:}"
   printf 'ssh -p %s %s@%s\n' "$port" "$(real_user)" "$host" > "$STATE_DIR/url.txt"
+  echo "bore" > "$STATE_DIR/tunnel-kind"
   ok "tunnel awam: $(cat "$STATE_DIR/url.txt")"
 }
 
 stop_tunnel() {
   local p
   if p="$(bore_pid)"; then kill "$p" 2>/dev/null || true; sleep 1; kill -9 "$p" 2>/dev/null || true; fi
-  rm -f "$STATE_DIR/bore.pid" "$STATE_DIR/url.txt"
+  if [ -f "$STATE_DIR/pinggy.pid" ]; then
+    p="$(cat "$STATE_DIR/pinggy.pid" 2>/dev/null || true)"
+    [ -n "$p" ] && { kill "$p" 2>/dev/null || true; sleep 1; kill -9 "$p" 2>/dev/null || true; }
+  fi
+  rm -f "$STATE_DIR/bore.pid" "$STATE_DIR/pinggy.pid" "$STATE_DIR/url.txt" "$STATE_DIR/tunnel-kind"
   [ "${1:-}" = "quiet" ] || ok "tunnel dihentikan"
+}
+
+tunnel_alive() {
+  bore_pid >/dev/null 2>&1 && return 0
+  local p; p="$(cat "$STATE_DIR/pinggy.pid" 2>/dev/null || true)"
+  [ -n "$p" ] && kill -0 "$p" 2>/dev/null
 }
 
 # --- 4. arahan ----------------------------------------------------------------
@@ -267,10 +337,10 @@ cmd_status() {
   else warn "login password: masih aktif"; fi
   local u; u="$(real_user)"
   if [ -s "$(user_home "$u")/.ssh/authorized_keys" ]; then ok "kunci awam: terdaftar ($u)"; else warn "kunci awam: kosong"; fi
-  if bore_pid >/dev/null; then
+  if tunnel_alive; then
     local st age=0; st="$(cat "$STATE_DIR/started" 2>/dev/null || echo 0)"
     [ "$st" != "0" ] && age=$(( $(date +%s) - st ))
-    ok "tunnel: hidup (${age}s) — $(cat "$STATE_DIR/url.txt" 2>/dev/null)"
+    ok "tunnel: hidup [$(cat "$STATE_DIR/tunnel-kind" 2>/dev/null || echo '?')] (${age}s) — $(cat "$STATE_DIR/url.txt" 2>/dev/null)"
   else
     warn "tunnel: mati — sudo bash $0 install"
   fi
