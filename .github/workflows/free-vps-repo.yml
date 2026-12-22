@@ -85,17 +85,19 @@ jobs:
           sleep 4
           CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ubuntu-web)
           echo "container ip=$CIP"
-          curl -s -o /dev/null -w 'plain_http=%{http_code}\n' --max-time 10 "http://$CIP:4201/" || true
-          curl -fsSL -o /tmp/cloudflared \
-            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x /tmp/cloudflared; /tmp/cloudflared --version
-          nohup /tmp/cloudflared tunnel --no-autoupdate --url "http://$CIP:4201" > /tmp/cf.log 2>&1 &
-          for i in $(seq 1 30); do
+          curl -s -o /dev/null -w "plain_http=%{http_code}\n" --max-time 10 "http://$CIP:4201/" || true
+          # cloudflared sebagai container + --network host: proses latar yang
+          # dimulakan dengan `nohup ... &` dalam satu step dibunuh bila step tamat,
+          # jadi tunnel mesti hidup dalam daemon Docker yang kekal sepanjang job.
+          docker rm -f cft >/dev/null 2>&1 || true
+          docker run -d --name cft --network host cloudflare/cloudflared:latest \
+            tunnel --no-autoupdate --url "http://$CIP:4201"
+          for i in $(seq 1 40); do
             sleep 4
-            U=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+            U=$(docker logs cft 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | head -1 || true)
             [ -n "$U" ] && { echo "URL=$U"; echo "$U" > /tmp/cfurl.txt; break; }
           done
-          [ -s /tmp/cfurl.txt ] || { tail -20 /tmp/cf.log; exit 1; }
+          [ -s /tmp/cfurl.txt ] || { docker logs cft 2>&1 | tail -20; exit 1; }
           sleep 6
           for i in 1 2 3 4 5; do
             C=$(curl -s -o /dev/null -w '%{http_code}' --max-time 25 "$(cat /tmp/cfurl.txt)" || echo 000)
@@ -131,4 +133,13 @@ jobs:
             docker ps -q --filter name=ubuntu-web | grep -q . || {
               echo "container mati — hidupkan semula"; cd /tmp/vpsrepo && nohup bash start.sh ubuntu >> /tmp/vps-build.log 2>&1 & sleep 40; }
             timeout 8 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8022' || docker restart ubuntu-web
+            docker ps -q --filter name=cft | grep -q . || {
+              echo "tunnel mati — hidupkan semula"
+              CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ubuntu-web)
+              docker rm -f cft >/dev/null 2>&1 || true
+              docker run -d --name cft --network host cloudflare/cloudflared:latest tunnel --no-autoupdate --url "http://$CIP:4201"
+              sleep 25
+              docker logs cft 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | head -1 > /tmp/cfurl.txt || true
+              echo "URL baharu: $(cat /tmp/cfurl.txt 2>/dev/null)"
+            }
           done
