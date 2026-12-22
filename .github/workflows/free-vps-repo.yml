@@ -1,14 +1,14 @@
 name: free-vps-repo
 # Jalankan repo GitHub yang di-scrape (1061700625/github_vps) di atas runner Actions.
-# Repo itu sendiri menyasarkan GitHub Codespaces; runner Actions ialah hos Linux
-# percuma yang sama kelas (4 vCPU / 16 GB) tetapi boleh diotomasi sepenuhnya.
-# Hasil: Ubuntu Desktop (SSH 8022 / RDP 3389 / web terminal 4200) + tunnel awam.
+# Repo itu menyasarkan GitHub Codespaces; runner Actions ialah hos Linux percuma
+# yang sama kelas (4 vCPU / 16 GB) tetapi boleh diotomasi sepenuhnya.
+# Tunnel: cloudflared quick tunnel (bore.pub sudah mati — DNS lame delegation).
 
 on:
   workflow_dispatch:
     inputs:
       minutes:
-        description: "Umur nod dalam minit (maks 340)"
+        description: "Umur nod dalam minit (maks 335)"
         required: true
         default: "330"
       repo:
@@ -23,7 +23,7 @@ permissions:
 jobs:
   vps:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -46,83 +46,78 @@ jobs:
           set -u
           ok=0
           for i in $(seq 1 90); do
-            if ss -ltn 2>/dev/null | grep -qE ':(8022|4200|3389)[[:space:]]'; then
-              n=$(ss -ltn 2>/dev/null | grep -cE ':(8022|4200|3389)[[:space:]]')
-              echo "cubaan $i: $n/3 port mendengar"
-              [ "$n" -ge 3 ] && { ok=1; break; }
-            else
-              echo "cubaan $i: belum ada port"
-            fi
+            a=$(ss -ltn 2>/dev/null | grep -cE ':8022[[:space:]]' || true)
+            b=$(ss -ltn 2>/dev/null | grep -cE ':4200[[:space:]]' || true)
+            echo "cubaan $i: sshd=$a web=$b"
+            [ "$a" -ge 1 ] && [ "$b" -ge 1 ] && { ok=1; break; }
             sleep 10
           done
-          echo "== log ekor =="; tail -25 /tmp/vps-build.log || true
+          echo "== log ekor =="; tail -20 /tmp/vps-build.log || true
           [ "$ok" = "1" ] || { echo "::error::container tidak hidup"; exit 1; }
           ss -ltn | grep -E ':(8022|4200|3389)'
 
-      - name: Uji dari dalam runner
+      - name: Bukti — SSH, web terminal, isi container
         run: |
           set -u
-          echo "== SSH banner 8022 =="
-          timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8022; head -1 <&3' || echo "GAGAL 8022"
-          echo "== RDP banner 3389 =="
-          timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/3389; head -c 11 <&3 | xxd | head -1' || echo "GAGAL 3389"
-          echo "== Web terminal 4200 =="
-          curl -s -o /dev/null -w 'http=%{http_code}\n' --max-time 12 http://127.0.0.1:4200/ || echo "GAGAL 4200"
-          echo "== docker ps =="; docker ps --format '{{.Names}} {{.Image}} {{.Status}} {{.Ports}}'
-
-      - name: Masukkan kunci awam ke container
-        run: |
-          set -eux
           KEY="$(tr -d '\r' < ./authorized_keys.pub)"
           docker exec ubuntu-web mkdir -p /root/.ssh
           docker exec ubuntu-web sh -c "grep -qF '$KEY' /root/.ssh/authorized_keys 2>/dev/null || echo '$KEY' >> /root/.ssh/authorized_keys"
-          docker exec ubuntu-web chmod 700 /root/.ssh
-          docker exec ubuntu-web chmod 600 /root/.ssh/authorized_keys
-          docker exec ubuntu-web sh -c 'wc -l < /root/.ssh/authorized_keys; sshd -T 2>/dev/null | grep -i "^pubkeyauthentication"'
+          docker exec ubuntu-web chmod 700 /root/.ssh; docker exec ubuntu-web chmod 600 /root/.ssh/authorized_keys
+          echo "== banner 8022 =="
+          timeout 10 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8022; head -1 <&3' || echo "GAGAL 8022"
+          echo "== web terminal 4200 =="
+          curl -sk -o /dev/null -w 'http=%{http_code}\n' --max-time 12 https://127.0.0.1:4200/ || echo "GAGAL 4200"
+          echo "== docker ps =="; docker ps --format '{{.Names}} {{.Image}} {{.Status}}'
+          echo "== isi container =="
+          docker exec ubuntu-web sh -c 'cat /etc/os-release | head -2; nproc; free -m | sed -n 2p; df -h / | tail -1; which xrdp sshd shellinaboxd'
+          echo "== ssh masuk sebagai root (kunci dari runner) =="
+          ssh-keygen -q -t ed25519 -N "" -f /tmp/tk
+          docker exec ubuntu-web sh -c "echo '$(cat /tmp/tk.pub)' >> /root/.ssh/authorized_keys"
+          ssh -i /tmp/tk -p 8022 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes root@127.0.0.1 \
+            'echo LOGIN-OK $(whoami)@$(hostname); uname -sr' 2>&1 | tail -3
 
-      - name: Tunnel hos (port 22) + tunnel container (port 8022)
+      - name: Tunnel cloudflared ke web terminal
         run: |
           set -eux
-          sudo bash node.sh install --port 45001
-          sudo cat /var/lib/boz-node/url.txt
-          sudo env STATE_DIR=/var/lib/boz-node-c SSH_PORT_TARGET=8022 REQ_PORT=45002 \
-            bash node.sh restart
-          sudo cat /var/lib/boz-node-c/url.txt
+          curl -fsSL -o /tmp/cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
+          nohup /tmp/cloudflared tunnel --no-autoupdate --no-tls-verify \
+            --url https://127.0.0.1:4200 > /tmp/cf.log 2>&1 &
+          for i in $(seq 1 30); do
+            sleep 4
+            U=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -1 || true)
+            [ -n "$U" ] && { echo "URL=$U"; echo "$U" > /tmp/cfurl.txt; break; }
+          done
+          [ -s /tmp/cfurl.txt ] || { tail -20 /tmp/cf.log; exit 1; }
+          sleep 5
+          curl -sk -o /dev/null -w 'tunnel_http=%{http_code}\n' --max-time 20 "$(cat /tmp/cfurl.txt)" || true
 
-      - name: Lapor alamat ke issue
+      - name: Lapor ke issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MINUTES: ${{ inputs.minutes }}
           REPO_IN: ${{ inputs.repo }}
         run: |
           set -eu
-          HOSTURL=$(sudo cat /var/lib/boz-node/url.txt)
-          CTURL=$(sudo cat /var/lib/boz-node-c/url.txt)
-          HPORT=$(printf '%s\n' "$HOSTURL" | sed -n 's/^ssh -p \([0-9]*\).*/\1/p')
-          CPORT=$(printf '%s\n' "$CTURL"   | sed -n 's/^ssh -p \([0-9]*\).*/\1/p')
+          URL=$(cat /tmp/cfurl.txt)
           EXP=$(( $(date -u +%s) + MINUTES * 60 ))
-          BODY=$(printf 'REPO=%s\nHOST_PORT=%s\nCT_PORT=%s\nEXPIRES_UTC=%s\nOWNER=%s\n\nHos (runner 4vCPU/16GB):\n```\n%s\n```\n\nContainer Ubuntu Desktop (root):\n```\nssh -i ~/.ssh/boz_lab_old -p %s root@bore.pub\n```\n\nSSH hos:\n```\n%s\n```\n\nWeb terminal: http://127.0.0.1:4200 (dalam nod) · RDP: 3389 root/root\nRun: %s/%s/actions/runs/%s\n' \
-            "$REPO_IN" "$HPORT" "$CPORT" "$EXP" "$GITHUB_RUN_ID" "$HOSTURL" "$CPORT" "$HOSTURL" \
-            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          BODY=$(printf 'REPO=%s\nEXPIRES_UTC=%s\nOWNER=%s\n\nWeb terminal (shellinabox di container Ubuntu Desktop):\n%s\nlogin: root / root\n\nRun: %s/%s/actions/runs/%s\n' \
+            "$REPO_IN" "$EXP" "$GITHUB_RUN_ID" "$URL" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
           gh issue create --title "free-vps-repo" --body "$BODY"
           echo "$BODY"
 
-      - name: Tahan hidup + nadi
+      - name: Tahan hidup
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MINUTES: ${{ inputs.minutes }}
         run: |
           set -u
-          TOTAL=$(( MINUTES * 60 ))
-          END=$(( $(date +%s) + TOTAL - 90 ))
+          END=$(( $(date +%s) + MINUTES * 60 - 240 ))
           while [ "$(date +%s)" -lt "$END" ]; do
             sleep 300
-            HP=$(sudo grep -oE 'listening at [^ ]+' /var/lib/boz-node/bore.log | tail -1 | awk '{print $3}')
-            CP=$(sudo grep -oE 'listening at [^ ]+' /var/lib/boz-node-c/bore.log | tail -1 | awk '{print $3}')
-            UP=$(docker ps --format '{{.Names}}' | tr '\n' ',')
-            echo "$(date -u +%H:%M) hos=$HP ctr=$CP up=$UP"
+            echo "$(date -u +%H:%M) up=$(docker ps --format '{{.Names}}' | tr '\n' ',') url=$(cat /tmp/cfurl.txt)"
             docker ps -q --filter name=ubuntu-web | grep -q . || {
-              echo "container mati — hidupkan semula"; cd /tmp/vpsrepo && nohup bash start.sh ubuntu >> /tmp/vps-build.log 2>&1 & sleep 30; }
+              echo "container mati — hidupkan semula"; cd /tmp/vpsrepo && nohup bash start.sh ubuntu >> /tmp/vps-build.log 2>&1 & sleep 40; }
+            timeout 8 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8022' || docker restart ubuntu-web
           done
-          gh issue list --search 'free-vps-repo in:title' --state open --json number --jq '.[0].number' \
-            | xargs -r -I{} gh issue comment {} --body "nod tamat pada $(date -u +%FT%TZ) (had 350 minit/job Actions)."
