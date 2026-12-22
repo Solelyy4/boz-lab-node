@@ -89,7 +89,7 @@ jobs:
           # dibunuh bila step tamat, container Docker kekal sepanjang job.
           docker rm -f cft >/dev/null 2>&1 || true
           docker run -d --name cft --network host cloudflare/cloudflared:latest \
-            tunnel --no-autoupdate --no-tls-verify --url "https://$CIP:4200"
+            tunnel --no-autoupdate --url "http://$CIP:4200"
           for i in $(seq 1 40); do
             sleep 4
             U=$(docker logs cft 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | head -1 || true)
@@ -143,7 +143,7 @@ jobs:
               echo "tunnel mati — hidupkan semula"
               CIP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' ubuntu-web)
               docker rm -f cft >/dev/null 2>&1 || true
-              docker run -d --name cft --network host cloudflare/cloudflared:latest tunnel --no-autoupdate --no-tls-verify --url "https://$CIP:4200"
+              docker run -d --name cft --network host cloudflare/cloudflared:latest tunnel --no-autoupdate --url "http://$CIP:4200"
               sleep 25
               docker logs cft 2>&1 | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | head -1 > /tmp/cfurl.txt || true
               echo "URL baharu: $(cat /tmp/cfurl.txt 2>/dev/null)"
